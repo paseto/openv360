@@ -79,8 +79,23 @@ pub fn beat(data_dir: &Path) {
     let _ = touch(&agent_beat(data_dir));
 }
 
+/// End other copies of this binary so a hung agent does not block respawn via
+/// single-instance (Windows Tauri after sleep/hibernate is a common case).
+fn kill_other_agent_processes() {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let filter = format!("PID ne {pid}");
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "openv360-agent.exe", "/FI", &filter])
+            .status();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Relaunch the agent proper, in service mode.
 fn spawn_agent() -> std::io::Result<()> {
+    kill_other_agent_processes();
     let exe = std::env::current_exe()?;
     Command::new(exe).args(["--autostart", "--service"]).spawn().map(|_| ())
 }

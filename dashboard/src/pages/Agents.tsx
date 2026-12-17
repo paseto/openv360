@@ -28,7 +28,7 @@ function uninstallCommand(os: Os, origin: string): string {
 const OS_NOTE: Record<Os, string> = {
   linux: "Runs on Ubuntu 24.04 / 26.04 and most desktops. Installs a background service that starts on boot and restarts if stopped. On GNOME/Wayland the employee logs out and back in once to finish setup.",
   macos: "On first launch the app asks for Screen Recording permission, then runs in the menu bar. Installs as a login agent that restarts if quit.",
-  windows: "Run in PowerShell as the employee (not as Administrator). Registers a logon task that restarts the agent if it is closed.",
+  windows: "Run in PowerShell as the employee (not as Administrator). Registers a logon task that restarts the agent if it is closed or stops responding (e.g. after sleep/hibernate).",
 };
 
 export function AgentsPage() {

@@ -46,13 +46,31 @@ $exe = Join-Path $env:LOCALAPPDATA "openv360\openv360-agent.exe"
 if (-not (Test-Path $exe)) { Die "installed app not found at $exe" }
 
 # Background service: a per-user scheduled task that launches openv360 at logon
-# and relaunches it every 2 minutes if it has been closed, so it keeps running.
+# and every 2 minutes checks the agent is alive (not only that a process exists).
+# After sleep/hibernate the exe can hang while still listed in Task Manager; the
+# agent touches agent.beat every ~2s, so a stale beat triggers kill + relaunch.
 try {
   $guard = Join-Path $env:LOCALAPPDATA "openv360\openv360-guard.ps1"
   @"
 `$exe = '$exe'
-if (-not (Get-Process -Name 'openv360-agent' -ErrorAction SilentlyContinue)) {
+`$beat = Join-Path `$env:APPDATA 'org.openv360.agent\agent.beat'
+`$staleSec = 90
+`$proc = Get-Process -Name 'openv360-agent' -ErrorAction SilentlyContinue
+function Start-Agent {
   Start-Process -FilePath `$exe -ArgumentList '--autostart','--service'
+}
+if (-not `$proc) {
+  Start-Agent
+  return
+}
+`$beatStale = `$true
+if (Test-Path `$beat) {
+  `$beatStale = ((Get-Date) - (Get-Item `$beat).LastWriteTime).TotalSeconds -gt `$staleSec
+}
+if (`$beatStale) {
+  Stop-Process -Name 'openv360-agent' -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 2
+  Start-Agent
 }
 "@ | Set-Content -Path $guard -Encoding UTF8
 
@@ -66,7 +84,7 @@ if (-not (Get-Process -Name 'openv360-agent' -ErrorAction SilentlyContinue)) {
   $repeat    = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
   $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
   Register-ScheduledTask -TaskName "openv360" -Action $action -Trigger @($atLogon, $repeat) -Settings $settings -Force -ErrorAction Stop | Out-Null
-  Say "Installed background task (starts at logon, restarts if closed)"
+  Say "Installed background task (starts at logon, restarts if closed or hung)"
 } catch {
   Warn "could not register the background task ($($_.Exception.Message)); openv360 will still start now"
 }
