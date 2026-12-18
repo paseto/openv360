@@ -14,11 +14,13 @@
 //!
 //! Coordination is done through small files in the data dir (no OS-specific
 //! process APIs, so it behaves the same on Windows, Linux and macOS):
-//! - `agent.beat` — the agent touches it every couple of seconds.
+//! - `sync.beat` — touched only when the Tokio sync loop is making progress
+//!   (server contact / upload). Used to detect a hung UI/runtime after sleep.
 //! - `watchdog.beat` — the watchdog touches it; its absence lets the agent tell
 //!   the watchdog died.
 //! - `standdown` — a recent mtime means "a controlled stop is in progress, do
 //!   not respawn" (written on update + uninstall).
+//! - `service.log` — append-only diagnostic log (watchdog, scheduled guard).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,14 +28,18 @@ use std::time::{Duration, SystemTime};
 
 /// How often the agent and watchdog refresh their heartbeats.
 pub const BEAT_EVERY: Duration = Duration::from_secs(2);
-/// The agent is considered dead/hung once its heartbeat is older than this.
-const AGENT_STALE: Duration = Duration::from_secs(8);
+/// Sync progress is considered stale once older than this. The sync loop normally
+/// beats at least once per minute (and during long uploads); 90s leaves headroom.
+pub const SYNC_STALE: Duration = Duration::from_secs(90);
 /// A stand-down marker newer than this suppresses respawns (update/uninstall
 /// window). After it, the watchdog resumes — so a failed update still recovers.
 const STANDDOWN_TTL: Duration = Duration::from_secs(10 * 60);
 
-fn agent_beat(data_dir: &Path) -> PathBuf {
-    data_dir.join("agent.beat")
+fn sync_beat_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("sync.beat")
+}
+fn service_log(data_dir: &Path) -> PathBuf {
+    data_dir.join("service.log")
 }
 fn watchdog_beat(data_dir: &Path) -> PathBuf {
     data_dir.join("watchdog.beat")
@@ -74,9 +80,27 @@ pub fn clear_standdown(data_dir: &Path) {
     let _ = std::fs::remove_file(standdown_file(data_dir));
 }
 
-/// The agent's heartbeat — proves the process is alive (and not deadlocked).
-pub fn beat(data_dir: &Path) {
-    let _ = touch(&agent_beat(data_dir));
+/// Stamp sync-loop progress (called from the sync loop only).
+pub fn sync_beat(data_dir: &Path) {
+    let _ = touch(&sync_beat_file(data_dir));
+}
+
+/// Append a line to `service.log` for field diagnosis (no Tauri logger required).
+pub fn service_log_line(data_dir: &Path, msg: &str) {
+    use std::io::Write;
+    let line = format!("{} {msg}\n", chrono_timestamp());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(service_log(data_dir))
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn chrono_timestamp() -> String {
+    use chrono::Local;
+    Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
 /// End other copies of this binary so a hung agent does not block respawn via
@@ -110,32 +134,34 @@ pub fn spawn_watchdog(data_dir: &Path) -> std::io::Result<std::process::Child> {
 /// Entry point when the binary is started with `--watchdog <data_dir>`. A plain
 /// loop with no UI/Tauri — it watches the agent's heartbeat and brings it back.
 pub fn run_watchdog(data_dir: PathBuf) {
-    log::info!("watchdog started for {}", data_dir.display());
+    service_log_line(&data_dir, "watchdog: started");
     loop {
         std::thread::sleep(BEAT_EVERY);
         // If we can't write into the data dir any more, the agent was
         // uninstalled (dir removed) — nothing left to guard.
         if touch(&watchdog_beat(&data_dir)).is_err() {
-            log::info!("watchdog: data dir gone; exiting");
+            service_log_line(&data_dir, "watchdog: data dir gone; exiting");
             return;
         }
         // A controlled stop (update/uninstall) is under way: stand aside. On an
         // update the installer relaunches the new build (which starts its own
         // watchdog); on an uninstall the files are being removed.
         if standdown_active(&data_dir) {
-            log::info!("watchdog: stand-down marker set; exiting");
+            service_log_line(&data_dir, "watchdog: stand-down; exiting");
             return;
         }
-        // Agent missed its heartbeat (killed or hung) -> bring it back, then exit;
-        // the fresh agent starts a new watchdog.
-        match age(&agent_beat(&data_dir)) {
-            Some(a) if a > AGENT_STALE => {
-                log::warn!("watchdog: agent heartbeat stale ({a:?}); respawning");
+        // Sync loop stopped making progress (killed, hung runtime, …).
+        match age(&sync_beat_file(&data_dir)) {
+            Some(a) if a > SYNC_STALE => {
+                service_log_line(&data_dir, &format!("watchdog: sync.beat stale ({a:?}); respawning"));
                 if let Err(e) = spawn_agent() {
-                    log::error!("watchdog: failed to respawn agent: {e}");
-                    continue; // try again next tick rather than giving up
+                    service_log_line(&data_dir, &format!("watchdog: respawn failed: {e}"));
+                    continue;
                 }
                 return;
+            }
+            None if !standdown_active(&data_dir) => {
+                // No beat yet after install — give the agent time to enroll.
             }
             _ => {}
         }
@@ -156,7 +182,6 @@ pub fn supervise(data_dir: PathBuf) {
     };
     loop {
         std::thread::sleep(BEAT_EVERY);
-        beat(&data_dir); // heartbeat for the watchdog
         // If our watchdog exited (killed, or it respawned us and stepped down),
         // start a new one — unless we're in a controlled stop.
         let gone = match child.as_mut() {
@@ -198,11 +223,14 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_is_recent() {
+    fn sync_beat_is_recent() {
         let d = tmp();
-        assert!(age(&agent_beat(&d)).is_none(), "no beat yet");
-        beat(&d);
-        assert!(age(&agent_beat(&d)).unwrap() < AGENT_STALE, "a fresh beat is not stale");
+        assert!(age(&sync_beat_file(&d)).is_none(), "no beat yet");
+        sync_beat(&d);
+        assert!(
+            age(&sync_beat_file(&d)).unwrap() < SYNC_STALE,
+            "a fresh sync beat is not stale"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

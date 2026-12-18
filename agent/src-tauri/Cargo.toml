@@ -1,6 +1,6 @@
 [package]
 name = "openv360-agent"
-version = "0.1.6"
+version = "0.1.6.1"
 edition = "2024"
 description = "openv360 desktop agent"
 license = "MIT"

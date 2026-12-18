@@ -53,21 +53,32 @@ try {
   $guard = Join-Path $env:LOCALAPPDATA "openv360\openv360-guard.ps1"
   @"
 `$exe = '$exe'
-`$beat = Join-Path `$env:APPDATA 'org.openv360.agent\agent.beat'
+`$data = Join-Path `$env:APPDATA 'org.openv360.agent'
+`$beat = Join-Path `$data 'sync.beat'
+`$log  = Join-Path `$data 'service.log'
 `$staleSec = 90
+function Log-Guard([string]`$m) {
+  New-Item -ItemType Directory -Force -Path `$data | Out-Null
+  Add-Content -Path `$log -Value ((Get-Date).ToString('o') + ' guard: ' + `$m)
+}
 `$proc = Get-Process -Name 'openv360-agent' -ErrorAction SilentlyContinue
 function Start-Agent {
+  Log-Guard 'starting agent'
   Start-Process -FilePath `$exe -ArgumentList '--autostart','--service'
 }
 if (-not `$proc) {
+  Log-Guard 'no process'
   Start-Agent
   return
 }
 `$beatStale = `$true
 if (Test-Path `$beat) {
   `$beatStale = ((Get-Date) - (Get-Item `$beat).LastWriteTime).TotalSeconds -gt `$staleSec
+} else {
+  Log-Guard 'sync.beat missing (treating as stale)'
 }
 if (`$beatStale) {
+  Log-Guard 'sync.beat stale — killing and restarting'
   Stop-Process -Name 'openv360-agent' -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 2
   Start-Agent

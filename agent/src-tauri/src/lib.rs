@@ -150,6 +150,7 @@ impl Agent {
     fn beat(&self) {
         self.sync_beat_ms
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        watchdog::sync_beat(&self.paths.data_dir);
     }
 
     fn save_config(&self, cfg: &Config) {
@@ -729,6 +730,10 @@ fn spawn_loops(app: AppHandle) {
             let stale_ms = (now_ms() - beat).max(0) as u64;
             if stale_ms >= WATCHDOG_STALE.as_secs() * 1000 {
                 log::error!("watchdog: sync loop silent for {stale_ms}ms; restarting process");
+                watchdog::service_log_line(
+                    &agent.paths.data_dir,
+                    &format!("agent: sync loop silent for {stale_ms}ms; exit"),
+                );
                 std::process::exit(1);
             }
         }
@@ -935,6 +940,12 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Info)
+                .max_file_size(2_000_000)
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                        file_name: Some("agent".into()),
+                    }),
+                ])
                 .build(),
         )
         .plugin(tauri_plugin_autostart::init(
@@ -959,6 +970,10 @@ pub fn run() {
             // alive and heartbeats so the watchdog can tell if we are killed/hung.
             if launched_by_autostart {
                 let _ = std::fs::create_dir_all(&data_dir);
+                watchdog::service_log_line(
+                    &data_dir,
+                    &format!("agent: started v{} (autostart)", env!("CARGO_PKG_VERSION")),
+                );
                 std::thread::spawn(move || watchdog::supervise(data_dir));
             }
 

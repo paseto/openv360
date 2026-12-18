@@ -3417,7 +3417,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "openv360-agent"
-version = "0.1.6"
+version = "0.1.6.1"
 dependencies = [
  "active-win-pos-rs",
  "anyhow",
